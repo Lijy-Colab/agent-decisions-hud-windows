@@ -7,7 +7,6 @@ import json
 import os
 import sys
 import threading
-import time
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -21,7 +20,9 @@ LOCAL_TZ = datetime.now().astimezone().tzinfo
 AGENTS = ["Claude Code", "Antigravity", "Codex", "Orca"]
 
 STATE_LOCK = threading.Lock()
+REFRESH_LOCK = threading.Lock()
 CACHED_STATS = None
+APP_VERSION = "1.0.0-windows"
 
 
 def build_stats(records):
@@ -81,7 +82,7 @@ def build_stats(records):
 def load_cached_records_fast():
     recs = []
     if os.path.exists(collector.RECORDS_PATH):
-        with open(collector.RECORDS_PATH, errors="replace") as fh:
+        with open(collector.RECORDS_PATH, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 try:
                     recs.append(json.loads(line))
@@ -92,17 +93,17 @@ def load_cached_records_fast():
 
 def do_refresh():
     global CACHED_STATS
-    recs, added = collector.refresh_records()
-    stats = build_stats(recs)
-    stats["newly_added"] = added
-    with STATE_LOCK:
-        CACHED_STATS = stats
-    return stats
+    with REFRESH_LOCK:
+        recs, added = collector.refresh_records()
+        stats = build_stats(recs)
+        stats["newly_added"] = added
+        with STATE_LOCK:
+            CACHED_STATS = stats
+        return stats
 
 
-def background_loop():
-    while True:
-        time.sleep(90)
+def background_loop(stop_event):
+    while not stop_event.wait(90):
         try:
             do_refresh()
         except Exception:
@@ -128,7 +129,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
     background: var(--bg); color: var(--fg); line-height: 1.45; -webkit-font-smoothing: antialiased;
   }
   .app { max-width: 1080px; margin: 0 auto; padding: 22px 24px 36px; }
@@ -706,27 +707,59 @@ class Handler(BaseHTTPRequestHandler):
                 stats = build_stats(load_cached_records_fast())
             self._send(200, json.dumps(stats, ensure_ascii=False), "application/json; charset=utf-8")
         elif path == "/health":
-            self._send(200, '{"ok":true}', "application/json")
+            self._send(200, json.dumps({
+                "ok": True,
+                "app": "agent-decisions-hud",
+                "version": APP_VERSION,
+                "platform": sys.platform,
+            }), "application/json")
         else:
             self._send(404, "Not found", "text/plain")
 
     def do_POST(self):
         path = urlparse(self.path).path
         if path == "/api/refresh":
-            stats = do_refresh()
+            try:
+                stats = do_refresh()
+            except Exception:
+                self._send(500, '{"error":"Refresh failed. Check local transcript access."}', "application/json")
+                return
             self._send(200, json.dumps(stats, ensure_ascii=False), "application/json; charset=utf-8")
         else:
             self._send(404, "Not found", "text/plain")
 
 
-def main():
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, handler):
+        self.stop_event = threading.Event()
+        super().__init__(address, handler)
+
+    def server_close(self):
+        self.stop_event.set()
+        super().server_close()
+
+
+def start_server(port=None):
+    """Bind a loopback server. The caller owns its serving thread and lifetime."""
     global CACHED_STATS
+    httpd = DashboardServer((HOST, PORT if port is None else port), Handler)
     CACHED_STATS = build_stats(load_cached_records_fast())
     threading.Thread(target=do_refresh, daemon=True).start()
-    threading.Thread(target=background_loop, daemon=True).start()
-    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"AgentDecisionsHUD listening on http://{HOST}:{PORT}", flush=True)
-    httpd.serve_forever()
+    threading.Thread(target=background_loop, args=(httpd.stop_event,), daemon=True).start()
+    return httpd
+
+
+def main():
+    httpd = start_server()
+    print(f"AgentDecisionsHUD listening on http://{HOST}:{httpd.server_port}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
 
 
 if __name__ == "__main__":

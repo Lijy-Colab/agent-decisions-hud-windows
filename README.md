@@ -1,77 +1,91 @@
-# Agent Decisions HUD (macOS)
+# Agent Decisions HUD for Windows
 
-A lightweight, **100% local** macOS floating HUD, menu bar counter, and `localhost` dashboard that tracks your **daily effective decisions** across all your coding agents — inspired by [Wenhao Chai's post](https://x.com/wenhaocha1/status/2107276372141826439).
+Windows 桌面悬浮窗与本地仪表盘，统计你每天与 Codex、Claude Code、Antigravity、Orca 交互时的有效决策。
 
-Supports:
-- **Claude Code** (Desktop App + CLI + `~/.claude/history.jsonl` fallback + `btw:` side questions + `AskUserQuestion` popups + `/goal`)
-- **Antigravity** (Desktop App + CLI + `@[Quote]` Side Chats + `ask_question` popups)
-- **Codex** (Desktop App + CLI + Side Chats + `request_user_input` popups)
-- **Orca** (Domain DB + `agy-sessions`)
+基于 [YangJL2003/agent-decisions-hud](https://github.com/YangJL2003/agent-decisions-hud) 的 MIT 许可版本适配。复用原项目的数据采集、分类规则和网页仪表盘，使用 Python/Tkinter 实现 Windows 桌面界面。原版 macOS 说明保存在 [README.macos.md](README.macos.md)。
 
----
+![Windows 悬浮窗，使用示例数据](assets/windows-hud.png)
 
-## One-Line Install (macOS 13+, Zero Gatekeeper Popups)
+## 功能
 
-Compiles the tiny native Swift app locally on your Mac in ~3 seconds — no unsigned download quarantine, no Electron bloat (~45 MB total RAM), no API keys, zero network uploads.
+- 可拖动、可置顶的紧凑悬浮窗，显示今日决策数、14 天堆叠趋势和各 Agent 的数量。
+- Windows 通知区域图标，提供显示、隐藏、打开仪表盘和退出入口。
+- 本地网页仪表盘，提供时间和 Agent 筛选、明暗主题、最近决策与 PNG 导出。
+- Windows 日志与缓存路径、UTF-8 中文文本、只读 SQLite 数据库兼容。
+- 开机启动可在界面中启用，安装时默认关闭。
+- Python 标准库实现，无需安装 pip 依赖。
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/YangJL2003/agent-decisions-hud/main/install.sh | bash
+## 安装
+
+需要 Windows 10/11 与 Python 3.10 或更高版本。Python 安装时需要包含 Tcl/Tk，可先运行 `python -m tkinter` 检查。
+
+在 PowerShell 中运行。
+
+```powershell
+git clone https://github.com/Lijy-Colab/agent-decisions-hud-windows.git
+cd agent-decisions-hud-windows
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-> **Requirements:** macOS 13.0+ with Xcode Command Line Tools (`xcode-select --install`) and `python3` (standard library only, zero `pip install`).
+安装到当前用户的 `%LOCALAPPDATA%\Programs\AgentDecisionsHUD`，并创建快捷方式。之后可从开始菜单打开 **Agent Decisions HUD**。
 
-Or clone and install locally:
+直接从源码启动。
 
-```bash
-git clone https://github.com/YangJL2003/agent-decisions-hud.git
-cd agent-decisions-hud
-./install.sh
+```powershell
+python .\src\windows_hud.py
 ```
 
----
+单独启动网页服务。
 
-## What It Measures
-
-Following the **Daily effective decisions** definition:
-
-- **Effective decision**: any human input that changes what happens next (instructions, approvals like `"ok"` / `"1"`, choices, rejections, corrections, rules, `/goal`, popup answers, and questions that take a stance).
-- **Excluded (`skip`)**: status checks, pure information questions without a stance, empty acknowledgments, resends, plus automated/non-human traffic (subagents, `sdk-cli`, `codex exec`, heartbeats, scheduled tasks, forked transcript duplicates).
-- **3-way stacked split** (bottom → top):
-  1. **No agent recommendation** (Blue `#1A73E8`) — proactive / unprompted decisions
-  2. **Went against the agent** (Light Blue `#8AB4F8`) — agent recommended a specific option and you rejected/replaced it
-  3. **Agreed with the agent** (Grey `#DADCE0`) — agent recommended a specific option and you accepted it
-
----
-
-## Features
-
-- **Always-on-Top Floating HUD**: Compact corner widget (`390×264`) showing today's decision count, 14-day stacked sparkline, and per-agent breakdown across all macOS Spaces.
-- **Menu Bar Live Counter (`◆ <today>`)**: Click to show/hide the HUD, toggle **Compact HUD / Full Panel (`920×700`)**, toggle **Always on Top**, toggle **Launch at Login**, or open the full dashboard in your browser.
-- **Permanent Localhost Dashboard (`http://127.0.0.1:8790`)**: Interactive filters by agent, time range (`All Time / 60d / 30d / 14d`), `Decision Split` vs. `By Agent` view, dark/light mode, live 90s background sync, and **one-click 1600×2000 (4:5) PNG export**.
-- **100% Local & Private**: Reads only your local transcripts and stores a local cache in `~/Library/Application Support/AgentDecisionsHUD/records.jsonl`. Nothing ever leaves your machine.
-
----
-
-## Uninstall
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/YangJL2003/agent-decisions-hud/main/uninstall.sh | bash
+```powershell
+python .\src\server.py
 ```
 
-Pass `--purge-data` if you also want to delete `~/Library/Application Support/AgentDecisionsHUD/`.
+默认仪表盘地址为 `http://127.0.0.1:8790`。悬浮窗和服务共享同一个端口，已有兼容服务时，悬浮窗会连接到它。
 
----
+## 数据与统计口径
 
-## 中文简要说明
+数据采集读取本机的 Agent 会话文件和只读数据库。缓存默认位于 `%LOCALAPPDATA%\AgentDecisionsHUD`，服务监听 `127.0.0.1`。
 
-一行命令在本地编译安装（约 3 秒，Apple Silicon / Intel 均适用，**不触发 macOS 无法验证开发者拦截**，纯本地运行、无需 API Key、不上传任何数据）：
+沿用原项目的三类决策。
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/YangJL2003/agent-decisions-hud/main/install.sh | bash
+| 类别 | 含义 |
+| --- | --- |
+| No recommendation | 没有 Agent 推荐时主动发出的指令或选择 |
+| Went against | 拒绝或替换 Agent 的建议 |
+| Agreed | 接受 Agent 的建议 |
+
+分类使用规则和关键词。结果是估计值，会受 Agent 版本、日志保留情况和表达方式影响。缺少某个 Agent 的本地日志时，其计数为零。Windows 上主要验证 Codex 的数据库及会话格式，其他 Agent 需要对应的日志存在才能采集。
+
+可以使用环境变量调整本地路径和端口。
+
+```powershell
+$env:AGENT_HUD_PORT = '8791'
+$env:AGENT_HUD_DATA_DIR = "$env:LOCALAPPDATA\AgentDecisionsHUD-custom"
+python .\src\windows_hud.py
 ```
 
-安装完成后会自动打开右上角置顶悬浮窗和菜单栏计数（`◆ 今日数`），完整面板地址为 `http://127.0.0.1:8790`，支持一键导出 4:5 卡片 PNG、明暗主题切换与开机自启。
+## 卸载
 
-## License
+在仓库目录中运行。
 
-MIT
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
+```
+
+需要一并清除统计缓存时，显式指定 `-PurgeData`。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -PurgeData
+```
+
+## 验证
+
+```powershell
+python -m unittest discover -s tests -v
+python .\src\windows_hud.py --smoke-test
+```
+
+## 来源与许可
+
+原作者与贡献者的 MIT 许可证见 [LICENSE](LICENSE)。Windows 适配由 [Lijy-Colab](https://github.com/Lijy-Colab) 维护。

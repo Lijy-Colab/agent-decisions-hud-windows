@@ -12,14 +12,59 @@ import json
 import os
 import re
 import sqlite3
+import sys
+import tempfile
+import threading
+from contextlib import closing
+from pathlib import Path
 from datetime import datetime, timezone
 
 LOCAL_TZ = datetime.now().astimezone().tzinfo
-DATA_DIR = os.environ.get(
-    "AGENT_HUD_DATA_DIR",
-    os.path.expanduser("~/Library/Application Support/AgentDecisionsHUD"),
+
+
+def application_support_directory(app_name, windows_variable="APPDATA"):
+    if sys.platform == "win32":
+        fallback = os.path.join(os.path.expanduser("~"), "AppData", "Local" if windows_variable == "LOCALAPPDATA" else "Roaming")
+        return os.path.join(os.environ.get(windows_variable) or fallback, app_name)
+    return os.path.expanduser(f"~/Library/Application Support/{app_name}")
+
+
+DATA_DIR = os.environ.get("AGENT_HUD_DATA_DIR") or application_support_directory(
+    "AgentDecisionsHUD", "LOCALAPPDATA"
 )
 RECORDS_PATH = os.path.join(DATA_DIR, "records.jsonl")
+REFRESH_LOCK = threading.Lock()
+
+
+def open_database_readonly(path):
+    # as_uri escapes #, ?, spaces and non-ASCII Windows profile names.
+    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+
+
+def latest_codex_database(root, prefix):
+    paths = []
+    for path in Path(root).glob(f"{prefix}_*.sqlite"):
+        version = path.stem.removeprefix(prefix + "_")
+        if version.isdigit():
+            paths.append((int(version), path))
+    return max(paths, default=(0, None), key=lambda item: item[0])[1]
+
+
+def automated_codex_session(source, originator):
+    if source in ("exec", "automation", "scheduled_task") or originator in ("codex_exec", "codex_python_sdk"):
+        return True
+    if isinstance(source, str):
+        try:
+            source = json.loads(source)
+        except (ValueError, TypeError):
+            return False
+    return isinstance(source, dict) and any(key in source for key in ("subagent", "automation", "scheduled_task"))
+
+
+def brain_conversation_id(filepath):
+    match = re.search(r"[\\/]brain[\\/]([^\\/]+)", str(filepath))
+    return match.group(1) if match else Path(filepath).parent.name
+
 
 SYS_REM_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 LOCAL_CMD_RE = re.compile(r"<local-command-[a-z-]+>.*?</local-command-[a-z-]+>", re.DOTALL)
@@ -168,7 +213,7 @@ def collect_claude_code():
         ep = None
         rows = []
         try:
-            with open(f, errors="replace") as fh:
+            with open(f, encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     try:
                         o = json.loads(line)
@@ -291,7 +336,7 @@ def collect_claude_code():
     if os.path.exists(hist_p):
         cc_ts_prefix = {(r["timestamp"][:16], r["user_input"][:40]) for r in records}
         try:
-            with open(hist_p, errors="replace") as fh:
+            with open(hist_p, encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     try:
                         o = json.loads(line)
@@ -332,121 +377,134 @@ def collect_claude_code():
 
 def collect_codex():
     records = []
-    cx_db = os.path.expanduser("~/.codex/state_5.sqlite")
-    th_db = os.path.expanduser("~/.codex/thread_history_1.sqlite")
+    root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    cx_db = latest_codex_database(root, "state")
+    th_db = latest_codex_database(root, "thread_history")
     seen_keys = set()
-    th_tids = set()
+    history_tids = set()
     excluded_tids = set()
 
-    if os.path.exists(cx_db) and os.path.exists(th_db):
+    # The state index and transcript history can arrive independently.
+    if cx_db is not None:
         try:
-            con_s = sqlite3.connect(f"file:{cx_db}?mode=ro", uri=True)
-            con_h = sqlite3.connect(f"file:{th_db}?mode=ro", uri=True)
-
-            keep_tids = set()
-            known_tids = set()
-            for tid, src, orig in con_s.execute("SELECT id, source, originator FROM threads"):
-                known_tids.add(tid)
-                is_sub = bool(src and src.startswith('{"subagent"'))
-                if src == "exec" or is_sub or orig in ("codex_exec", "codex_python_sdk"):
-                    excluded_tids.add(tid)
-                else:
-                    keep_tids.add(tid)
-
-            for (tid,) in con_h.execute("SELECT DISTINCT thread_id FROM thread_items WHERE item_type='userMessage'"):
-                th_tids.add(tid)
-                if tid not in known_tids:
-                    keep_tids.add(tid)
-
-            for tid in sorted(keep_tids):
-                rows = con_h.execute(
-                    "SELECT item_type, created_at_ms, item_json FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal ASC",
-                    (tid,),
-                ).fetchall()
-                last_agent = ""
-                for itype, cms, ij in rows:
-                    try:
-                        obj = json.loads(ij)
-                    except Exception:
-                        continue
-                    if itype == "agentMessage":
-                        txt = obj.get("text", "")
-                        if not txt and isinstance(obj.get("content"), list):
-                            txt = "\n".join(b.get("text", "") for b in obj["content"] if isinstance(b, dict))
-                        if txt and txt.strip():
-                            last_agent = txt.strip()
-                    elif itype == "userMessage":
-                        parts = [b.get("text", "") for b in (obj.get("content") or []) if isinstance(b, dict) and b.get("type") in ("text", "input_text")]
-                        txt = BROWSER_CTX_RE.sub("", "\n".join(parts)).strip()
-                        if not txt or txt.startswith("<heartbeat>"):
-                            continue
-                        is_popup = txt.startswith("<send_user_message_question_reply>")
-                        day, ts_local = ms_to_local(cms)
-                        if not day:
-                            continue
-                        hk = (ts_local[:19], norm_hash(txt))
-                        if hk in seen_keys:
-                            continue
-                        seen_keys.add(hk)
-                        records.append({
-                            "agent": "Codex",
-                            "session_id": tid,
-                            "date": day,
-                            "timestamp": ts_local,
-                            "input_kind": "popup_answer" if is_popup else "message",
-                            "prev_reply": clean_snippet(last_agent, 900),
-                            "user_input": txt[:700],
-                        })
-            con_s.close()
-            con_h.close()
-        except Exception:
+            with closing(open_database_readonly(cx_db)) as connection:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(threads)")}
+                source_column = "source" if "source" in columns else "NULL"
+                origin_column = "originator" if "originator" in columns else "NULL"
+                for tid, source, originator in connection.execute(
+                    f"SELECT id, {source_column}, {origin_column} FROM threads"
+                ):
+                    if automated_codex_session(source, originator):
+                        excluded_tids.add(tid)
+        except (sqlite3.Error, OSError):
             pass
 
-    # Fallback: plain JSONL sessions (e.g., standalone Codex CLI without SQLite history)
-    for f in sorted(glob.glob(os.path.expanduser("~/.codex/sessions/**/*.jsonl"), recursive=True)):
-        bn = os.path.basename(f).replace(".jsonl", "")
-        parts = bn.split("-")
-        tid = "-".join(parts[-5:]) if len(parts) >= 5 else bn
-        if tid in th_tids or tid in excluded_tids:
+    if th_db is not None:
+        try:
+            with closing(open_database_readonly(th_db)) as connection:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(thread_items)")}
+                order_column = "rollout_ordinal" if "rollout_ordinal" in columns else "created_at_ms"
+                tids = [row[0] for row in connection.execute(
+                    "SELECT DISTINCT thread_id FROM thread_items WHERE item_type='userMessage'"
+                )]
+                for tid in sorted(tids):
+                    if tid in excluded_tids:
+                        continue
+                    rows = connection.execute(
+                        "SELECT item_type, created_at_ms, item_json FROM thread_items "
+                        "WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') "
+                        f"ORDER BY {order_column} ASC",
+                        (tid,),
+                    ).fetchall()
+                    last_agent = ""
+                    for item_type, created_ms, item_json in rows:
+                        try:
+                            obj = json.loads(item_json)
+                        except (ValueError, TypeError):
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        content = obj.get("content") or []
+                        if isinstance(content, str):
+                            text = content
+                        else:
+                            text = "\n".join(
+                                block.get("text", "") for block in content
+                                if isinstance(block, dict) and block.get("type") in ("text", "input_text", "output_text")
+                            )
+                        if item_type == "agentMessage":
+                            last_agent = (obj.get("text") or text or last_agent).strip()
+                            continue
+                        text = BROWSER_CTX_RE.sub("", text).strip()
+                        if not text or text.startswith("<heartbeat>"):
+                            continue
+                        day, timestamp = ms_to_local(created_ms)
+                        if not day:
+                            continue
+                        key = (timestamp[:19], norm_hash(text))
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        records.append({
+                            "agent": "Codex", "session_id": tid,
+                            "date": day, "timestamp": timestamp,
+                            "input_kind": "popup_answer" if text.startswith("<send_user_message_question_reply>") else "message",
+                            "prev_reply": clean_snippet(last_agent, 900),
+                            "user_input": text[:700],
+                        })
+                    history_tids.add(tid)
+        except (sqlite3.Error, OSError):
+            pass
+
+    # Standalone CLI installations may have JSONL sessions and no history DB.
+    for filepath in sorted((root / "sessions").rglob("*.jsonl")):
+        basename = filepath.stem
+        parts = basename.split("-")
+        tid = "-".join(parts[-5:]) if len(parts) >= 5 else basename
+        if tid in history_tids or tid in excluded_tids:
             continue
         last_agent = ""
         try:
-            with open(f, errors="replace") as fh:
-                for line in fh:
+            with filepath.open(encoding="utf-8", errors="replace") as handle:
+                for line in handle:
                     try:
-                        o = json.loads(line)
-                    except Exception:
+                        row = json.loads(line)
+                    except ValueError:
                         continue
-                    t = o.get("type")
-                    p = o.get("payload") or {}
-                    if t == "session_meta":
-                        if p.get("source") == "exec" or isinstance(p.get("source"), dict) or p.get("originator") in ("codex_exec", "codex_python_sdk"):
+                    if not isinstance(row, dict):
+                        continue
+                    payload = row.get("payload") or {}
+                    if not isinstance(payload, dict):
+                        continue
+                    if row.get("type") == "session_meta":
+                        tid = payload.get("id") or tid
+                        if tid in history_tids or tid in excluded_tids or automated_codex_session(
+                            payload.get("source"), payload.get("originator")
+                        ):
                             break
-                    elif t == "event_msg" and isinstance(p, dict):
-                        pt = p.get("type")
-                        if pt == "agent_message" and p.get("message"):
-                            last_agent = str(p["message"]).strip()
-                        elif pt == "user_message" and p.get("message"):
-                            txt = BROWSER_CTX_RE.sub("", str(p["message"])).strip()
-                            if not txt or txt.startswith("<heartbeat>"):
+                    elif row.get("type") == "event_msg":
+                        event_type = payload.get("type")
+                        if event_type == "agent_message" and payload.get("message"):
+                            last_agent = str(payload["message"]).strip()
+                        elif event_type == "user_message" and payload.get("message"):
+                            text = BROWSER_CTX_RE.sub("", str(payload["message"])).strip()
+                            if not text or text.startswith("<heartbeat>"):
                                 continue
-                            day, ts_local = iso_to_local(o.get("timestamp"))
+                            day, timestamp = iso_to_local(row.get("timestamp"))
                             if not day:
                                 continue
-                            hk = (ts_local[:19], norm_hash(txt))
-                            if hk in seen_keys:
+                            key = (timestamp[:19], norm_hash(text))
+                            if key in seen_keys:
                                 continue
-                            seen_keys.add(hk)
+                            seen_keys.add(key)
                             records.append({
-                                "agent": "Codex",
-                                "session_id": tid,
-                                "date": day,
-                                "timestamp": ts_local,
-                                "input_kind": "popup_answer" if txt.startswith("<send_user_message_question_reply>") else "message",
+                                "agent": "Codex", "session_id": tid,
+                                "date": day, "timestamp": timestamp,
+                                "input_kind": "popup_answer" if text.startswith("<send_user_message_question_reply>") else "message",
                                 "prev_reply": clean_snippet(last_agent, 900),
-                                "user_input": txt[:700],
+                                "user_input": text[:700],
                             })
-        except Exception:
+        except OSError:
             continue
 
     return records
@@ -454,10 +512,10 @@ def collect_codex():
 
 def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"):
     out = []
-    cid = filepath.split("/brain/")[1].split("/")[0]
+    cid = brain_conversation_id(filepath)
     steps = []
     try:
-        with open(filepath, errors="replace") as fh:
+        with open(filepath, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 try:
                     steps.append(json.loads(line))
@@ -544,7 +602,7 @@ def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"
 def parse_agy_db_fallback(db_path, agent_name, cid, seen_keys):
     out = []
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
+        con = open_database_readonly(db_path)
         try:
             if con.execute("SELECT COUNT(*) FROM parent_references").fetchone()[0] > 0:
                 con.close()
@@ -593,7 +651,7 @@ def collect_antigravity():
     parents = {}
     if os.path.exists(agy_db):
         try:
-            con = sqlite3.connect(f"file:{agy_db}?mode=ro&immutable=1", uri=True)
+            con = open_database_readonly(agy_db)
             parents = dict(con.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall())
             sum_meta = {r[0]: (r[1], r[2]) for r in con.execute("SELECT conversation_id, parent_conversation_id, agent_name FROM conversation_summaries").fetchall()}
             con.close()
@@ -605,7 +663,7 @@ def collect_antigravity():
         "~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
     ]:
         for f in sorted(glob.glob(os.path.expanduser(pattern))):
-            cid = f.split("/brain/")[1].split("/")[0]
+            cid = brain_conversation_id(f)
             seen_cids.add(cid)
             # Exclude automated subagents, keep root conversations + human Side Chats
             if cid in sum_meta and sum_meta[cid][1]:
@@ -627,10 +685,11 @@ def collect_orca():
     seen_keys = set()
     seen_cids = set()
 
-    orca_db = os.path.expanduser("~/Library/Application Support/orca/agent-session-domain.db")
+    orca_root = application_support_directory("orca")
+    orca_db = os.path.join(orca_root, "agent-session-domain.db")
     if os.path.exists(orca_db):
         try:
-            con = sqlite3.connect(f"file:{orca_db}?mode=ro", uri=True)
+            con = open_database_readonly(orca_db)
             for (sid, rec_j) in con.execute("SELECT session_id, record_json FROM agent_session_records"):
                 try:
                     rec = json.loads(rec_j)
@@ -690,8 +749,8 @@ def collect_orca():
             pass
 
     existing_dh = {(r["date"], norm_hash(r["user_input"])) for r in records}
-    for f in sorted(glob.glob(os.path.expanduser("~/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl"))):
-        cid = f.split("/brain/")[1].split("/")[0]
+    for f in sorted(glob.glob(os.path.join(orca_root, "agy-sessions", "*", "brain", "*", ".system_generated", "logs", "transcript.jsonl"))):
+        cid = brain_conversation_id(f)
         seen_cids.add(cid)
         for r in parse_agy_transcript(f, "Orca", seen_keys):
             dh = (r["date"], norm_hash(r["user_input"]))
@@ -699,7 +758,7 @@ def collect_orca():
                 records.append(r)
                 existing_dh.add(dh)
 
-    for db in sorted(glob.glob(os.path.expanduser("~/Library/Application Support/orca/agy-sessions/*/conversations/*.db"))):
+    for db in sorted(glob.glob(os.path.join(orca_root, "agy-sessions", "*", "conversations", "*.db"))):
         cid = os.path.basename(db).replace(".db", "")
         if cid in seen_cids:
             continue
@@ -713,48 +772,58 @@ def collect_orca():
 
 
 def refresh_records():
-    os.makedirs(DATA_DIR, exist_ok=True)
-    existing = {}
-    existing_day_hash = {}
-    max_id = -1
+    with REFRESH_LOCK:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        existing = {}
+        existing_day_hash = {}
+        max_id = -1
 
-    if os.path.exists(RECORDS_PATH):
-        with open(RECORDS_PATH, errors="replace") as fh:
-            for line in fh:
-                try:
-                    r = json.loads(line)
-                except Exception:
-                    continue
-                k = make_key(r["agent"], r["timestamp"], r["user_input"])
-                existing[k] = r
-                existing_day_hash[(r["agent"], r["date"], norm_hash(r["user_input"]))] = r
-                if isinstance(r.get("id"), int) and r["id"] > max_id:
-                    max_id = r["id"]
+        if os.path.exists(RECORDS_PATH):
+            with open(RECORDS_PATH, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                    except Exception:
+                        continue
+                    k = make_key(r["agent"], r["timestamp"], r["user_input"])
+                    existing[k] = r
+                    existing_day_hash[(r["agent"], r["date"], norm_hash(r["user_input"]))] = r
+                    if isinstance(r.get("id"), int) and r["id"] > max_id:
+                        max_id = r["id"]
 
-    fresh = collect_claude_code() + collect_codex() + collect_antigravity() + collect_orca()
-    added = 0
-    for r in fresh:
-        k = make_key(r["agent"], r["timestamp"], r["user_input"])
-        dh = (r["agent"], r["date"], norm_hash(r["user_input"]))
-        if k in existing or dh in existing_day_hash:
-            continue
-        max_id += 1
-        r["id"] = max_id
-        r["label"] = classify_decision(r.get("prev_reply", ""), r.get("user_input", ""), r.get("input_kind", "message"))
-        existing[k] = r
-        existing_day_hash[dh] = r
-        added += 1
+        fresh = collect_claude_code() + collect_codex() + collect_antigravity() + collect_orca()
+        added = 0
+        for r in fresh:
+            k = make_key(r["agent"], r["timestamp"], r["user_input"])
+            dh = (r["agent"], r["date"], norm_hash(r["user_input"]))
+            if k in existing or dh in existing_day_hash:
+                continue
+            max_id += 1
+            r["id"] = max_id
+            r["label"] = classify_decision(r.get("prev_reply", ""), r.get("user_input", ""), r.get("input_kind", "message"))
+            existing[k] = r
+            existing_day_hash[dh] = r
+            added += 1
 
-    all_recs = sorted(existing.values(), key=lambda x: (x["timestamp"], x["agent"], x.get("id", 0)))
-    if added > 0 or not os.path.exists(RECORDS_PATH):
-        tmp = RECORDS_PATH + ".tmp"
-        with open(tmp, "w") as out_f:
-            for r in all_recs:
-                out_f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        os.replace(tmp, RECORDS_PATH)
+        all_recs = sorted(existing.values(), key=lambda x: (x["timestamp"], x["agent"], x.get("id", 0)))
+        if added > 0 or not os.path.exists(RECORDS_PATH):
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", newline="\n", dir=DATA_DIR,
+                    prefix="records-", suffix=".tmp", delete=False,
+                ) as output:
+                    temp_path = output.name
+                    for record in all_recs:
+                        output.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temp_path, RECORDS_PATH)
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    os.unlink(temp_path)
 
-    return all_recs, added
-
+        return all_recs, added
 
 if __name__ == "__main__":
     recs, added = refresh_records()
