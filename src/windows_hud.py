@@ -25,13 +25,14 @@ import collector
 import server
 
 
-VERSION = "1.0.0-windows"
+VERSION = "1.1.0-windows"
 APP_TITLE = "Agent Decisions HUD"
 BG = "#111820"
 CARD = "#18222e"
 FG = "#edf2f8"
 MUTED = "#9aaec4"
 COLORS = ("#1A73E8", "#8AB4F8", "#DADCE0")
+AUTO_COLOR = "#71d5b5"
 LOG = logging.getLogger("agent_decisions_hud")
 
 
@@ -201,6 +202,11 @@ class HUD:
         self.closed = False
         self.busy = False
         self.tray = None
+        self.last_stats = None
+        self.chart_mode = "human"
+        self.event_timer = None
+        self.refresh_timer = None
+        self.smoke_timer = None
         self.settings_path = Path(collector.DATA_DIR) / "hud-settings.json"
         self.settings = self.load_settings()
         self.root = tk.Tk()
@@ -222,11 +228,11 @@ class HUD:
         except (OSError, AttributeError):
             LOG.exception("Could not create system tray icon")
             self.hide_button.configure(state=tk.DISABLED)
-        self.root.after(100, self.process_events)
-        self.root.after(30_000, self.periodic_refresh)
+        self.event_timer = self.root.after(100, self.process_events)
+        self.refresh_timer = self.root.after(30_000, self.periodic_refresh)
         self.ensure_server()
         if smoke_test:
-            self.root.after(5_000, self.close)
+            self.smoke_timer = self.root.after(5_000, self.close)
 
     def callback_error(self, exc_type, exc_value, traceback):
         LOG.error("HUD callback failed", exc_info=(exc_type, exc_value, traceback))
@@ -296,10 +302,34 @@ class HUD:
 
         summary = tk.Frame(frame, bg=BG)
         summary.pack(fill="x", padx=20, pady=(1, 0))
-        self.count = tk.Label(summary, text="—", font=("Segoe UI", 35, "bold"), bg=BG, fg=FG, anchor="w")
-        self.count.pack(side="left")
-        tk.Label(summary, text="effective decisions\ntoday", font=("Segoe UI", 10),
-                 justify="left", bg=BG, fg=MUTED).pack(side="left", padx=12, pady=(10, 0))
+        summary.columnconfigure((0, 1), weight=1)
+        human_summary = tk.Frame(summary, bg=BG)
+        human_summary.grid(row=0, column=0, sticky="ew")
+        auto_summary = tk.Frame(summary, bg=BG)
+        auto_summary.grid(row=0, column=1, sticky="ew", padx=(16, 0))
+        tk.Label(human_summary, text="Human decisions · all agents today", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(5, 0))
+        self.count = tk.Label(human_summary, text="—", font=("Segoe UI", 32, "bold"), bg=BG, fg=FG, anchor="w")
+        self.count.pack(fill="x")
+        tk.Label(auto_summary, text="Auto actions · Codex today", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(5, 0))
+        self.auto_count = tk.Label(auto_summary, text="—", font=("Segoe UI", 32, "bold"), bg=BG,
+                                   fg=AUTO_COLOR, anchor="w")
+        self.auto_count.pack(fill="x")
+        self.auto_details = tk.Label(frame, text="Codex auto metrics unavailable", bg=BG, fg=MUTED,
+                                     font=("Segoe UI", 8), anchor="w")
+        self.auto_details.pack(fill="x", padx=20, pady=(0, 4))
+
+        chart_controls = tk.Frame(frame, bg=BG)
+        chart_controls.pack(fill="x", padx=14)
+        self.chart_buttons = {}
+        for mode, label in (("human", "Human"), ("auto", "Auto")):
+            button = self.button(chart_controls, label, lambda value=mode: self.set_chart_mode(value))
+            button.pack(side="left")
+            self.chart_buttons[mode] = button
+        self.chart_buttons["human"].configure(fg=COLORS[1])
+        tk.Label(chart_controls, text="Last 14 days", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(side="right", padx=6)
 
         self.chart_font = tkfont.Font(root=self.root, family="Segoe UI", size=8)
         chart_height = 76 + self.chart_font.metrics("linespace")
@@ -307,9 +337,15 @@ class HUD:
         self.chart.pack(fill="x", padx=20, pady=(2, 0))
         legend = tk.Frame(frame, bg=BG)
         legend.pack(fill="x", padx=20, pady=(2, 8))
+        self.human_legend = tk.Frame(legend, bg=BG)
+        self.human_legend.pack(fill="x")
         for color, label in zip(COLORS, ("Independent", "Against", "Agreed")):
-            tk.Label(legend, text="●", font=("Segoe UI", 9), bg=BG, fg=color).pack(side="left")
-            tk.Label(legend, text=label, font=("Segoe UI", 8), bg=BG, fg=MUTED).pack(side="left", padx=(2, 12))
+            tk.Label(self.human_legend, text="●", font=("Segoe UI", 9), bg=BG, fg=color).pack(side="left")
+            tk.Label(self.human_legend, text=label, font=("Segoe UI", 8), bg=BG, fg=MUTED).pack(side="left", padx=(2, 12))
+        self.auto_legend = tk.Frame(legend, bg=BG)
+        tk.Label(self.auto_legend, text="●", font=("Segoe UI", 9), bg=BG, fg=AUTO_COLOR).pack(side="left")
+        tk.Label(self.auto_legend, text="Codex actions", font=("Segoe UI", 8), bg=BG,
+                 fg=MUTED).pack(side="left", padx=(2, 0))
 
         agents_frame = tk.Frame(frame, bg=CARD)
         agents_frame.pack(fill="x", padx=16)
@@ -444,12 +480,28 @@ class HUD:
 
     def periodic_refresh(self):
         self.fetch_stats()
-        self.root.after(30_000, self.periodic_refresh)
+        self.refresh_timer = self.root.after(30_000, self.periodic_refresh)
 
     def render_stats(self, stats):
+        self.last_stats = stats
         summary = stats["today_summary"]
         count = int(summary["eff"])
         self.count.configure(text=f"{count:,}")
+        autonomy = stats.get("autonomy") or {}
+        if autonomy.get("available"):
+            auto = autonomy.get("today_summary") or {}
+            actions = int(auto.get("actions", 0))
+            inputs = int(auto.get("human_inputs", 0))
+            ratio = f"{float(auto.get('actions_per_input') or actions / inputs):.1f}" if inputs else "—"
+            self.auto_count.configure(text=f"{actions:,}")
+            self.auto_details.configure(text=(
+                f"Codex · {inputs:,} inputs"
+                f" · {int(auto.get('runs', 0)):,} runs"
+                f" · {ratio} actions/input"
+            ))
+        else:
+            self.auto_count.configure(text="—")
+            self.auto_details.configure(text="Codex auto metrics unavailable")
         for name, label in self.agent_counts.items():
             label.configure(text=f"{name}   {summary['by_agent'].get(name, 0):,}")
         self.draw_chart(stats)
@@ -457,22 +509,44 @@ class HUD:
         if self.tray:
             self.tray.update(count)
 
+    def set_chart_mode(self, mode):
+        if mode not in ("human", "auto"):
+            return
+        self.chart_mode = mode
+        for value, button in self.chart_buttons.items():
+            button.configure(fg=COLORS[1] if value == mode else MUTED)
+        self.human_legend.pack_forget()
+        self.auto_legend.pack_forget()
+        legend = self.auto_legend if mode == "auto" else self.human_legend
+        legend.pack(fill="x")
+        if self.last_stats is not None:
+            self.draw_chart(self.last_stats)
+
     def draw_chart(self, stats):
         self.chart.delete("all")
         today = date.fromisoformat(stats["today"])
         days = [(today - timedelta(days=13 - i)).isoformat() for i in range(14)]
-        values = []
-        for day in days:
-            counts = stats.get("daily", {}).get(day, {}).values()
-            values.append([sum(int(row[index]) for row in counts) for index in range(3)])
-        maximum = max(1, max(sum(row) for row in values))
         self.chart.update_idletasks()
         width = max(300, self.chart.winfo_width())
+        autonomy = stats.get("autonomy") or {}
+        if self.chart_mode == "auto" and not autonomy.get("available"):
+            self.chart.create_text(width / 2, 36, text="Auto metrics unavailable", fill=MUTED,
+                                   font=self.chart_font)
+            return
+        values = []
+        for day in days:
+            if self.chart_mode == "auto":
+                values.append([int(autonomy.get("daily", {}).get(day, {}).get("actions", 0))])
+            else:
+                counts = stats.get("daily", {}).get(day, {}).values()
+                values.append([sum(int(row[index]) for row in counts) for index in range(3)])
+        maximum = max(1, max(sum(row) for row in values))
+        colors = (AUTO_COLOR,) if self.chart_mode == "auto" else COLORS
         step = width / 14
         for index, row in enumerate(values):
             x = index * step + 2
             bottom = 64
-            for value, color in zip(row, COLORS):
+            for value, color in zip(row, colors):
                 height = value / maximum * 52
                 if height:
                     self.chart.create_rectangle(x, bottom - height, x + step - 6, bottom, fill=color, outline="")
@@ -509,12 +583,15 @@ class HUD:
         except queue.Empty:
             pass
         if not self.closed:
-            self.root.after(150, self.process_events)
+            self.event_timer = self.root.after(150, self.process_events)
 
     def close(self):
         if self.closed:
             return
         self.closed = True
+        for timer in (self.event_timer, self.refresh_timer, self.smoke_timer):
+            if timer is not None:
+                self.root.after_cancel(timer)
         self.save_settings()
         if self.tray:
             self.tray.close()

@@ -25,6 +25,7 @@ chmod +x "$APP_DIR/Contents/MacOS/AgentDecisionsHUD"
 
 cp "$ROOT_DIR/src/server.py" "$APP_DIR/Contents/Resources/server.py"
 cp "$ROOT_DIR/src/collector.py" "$APP_DIR/Contents/Resources/collector.py"
+cp "$ROOT_DIR/src/autonomy.py" "$APP_DIR/Contents/Resources/autonomy.py"
 cp "$ROOT_DIR/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 chmod +x "$APP_DIR/Contents/Resources/server.py" "$APP_DIR/Contents/Resources/collector.py"
 

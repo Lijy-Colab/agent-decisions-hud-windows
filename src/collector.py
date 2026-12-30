@@ -34,6 +34,7 @@ DATA_DIR = os.environ.get("AGENT_HUD_DATA_DIR") or application_support_directory
 )
 RECORDS_PATH = os.path.join(DATA_DIR, "records.jsonl")
 REFRESH_LOCK = threading.Lock()
+CLASSIFICATION_VERSION = 2
 
 
 def open_database_readonly(path):
@@ -113,13 +114,13 @@ REC_PAT = re.compile(
 )
 
 AGREE_PAT = re.compile(
-    r"^(ok|okay|yes|yep|yeah|sure|good|sounds good|lgtm|1|a|option 1|option a|go ahead|proceed|approved?|do it|agreed|let's do (that|it|this)|"
-    r"同意|可以|好|好的|行|允许|批准|按你说的|就按这个|采用|接受|走推荐|走方案\s*[a1]|方案\s*[a1]|就选推荐|选推荐|按推荐)",
+    r"^(?:(?:ok|okay|yes|yep|yeah|sure|good|sounds good|lgtm|option 1|option a|go ahead|proceed|approved?|do it|agreed|let's do (?:that|it|this))\b|"
+    r"[1a][\s.!。！]*$|同意|可以|好的|好(?=$|[\s，。！,!.])|行(?=$|[\s，。！,!.])|允许|批准|按你说的|就按这个|采用|接受|走推荐|走方案\s*[a1]|方案\s*[a1]|就选推荐|选推荐|按推荐)",
     re.IGNORECASE,
 )
 
 AGAINST_PAT = re.compile(
-    r"(不用|不要|不采纳|拒绝|反对|不行|我坚持|不推荐|别用|改用|换成|换方案|走方案\s*[b2c3d4]|方案\s*[b2c3d4]|"
+    r"(不用|不要|不同意|不接受|不采纳|拒绝|反对|不行|我坚持|不推荐|别用|改用|换成|换方案|走方案\s*[b2c3d4]|方案\s*[b2c3d4]|"
     r"\b(instead|don't|do not|reject|no,|nope|rather|option [b2c3d4]|not that|override|disagree)\b)",
     re.IGNORECASE,
 )
@@ -133,8 +134,24 @@ def norm_hash(text):
     return hashlib.sha1(s.encode("utf-8", "ignore")).hexdigest()[:16]
 
 
-def make_key(agent, timestamp, user_input):
-    return f"{agent}|{(timestamp or '')[:19]}|{norm_hash(user_input)}"
+def make_key(agent, timestamp, user_input, session_id="", source_event_id=None):
+    if source_event_id:
+        return f"{agent}|event:{source_event_id}|{timestamp or ''}"
+    text = re.sub(r"\s+", " ", (user_input or "")).strip()
+    digest = hashlib.sha256(text.encode("utf-8", "ignore")).hexdigest()
+    # A stable event ID plus its timestamp survives a fork's inherited history.
+    # Without one, retain session identity so simultaneous real inputs survive.
+    return f"{agent}|session:{session_id}|{timestamp or ''}|{digest}"
+
+
+def record_key(record):
+    return make_key(record["agent"], record["timestamp"], record["user_input"],
+                    record.get("session_id", ""), record.get("source_event_id"))
+
+
+def legacy_record_key(record):
+    return (record["agent"], record.get("session_id", ""),
+            record["timestamp"][:19], norm_hash(record["user_input"]))
 
 
 def iso_to_local(iso_str):
@@ -148,7 +165,7 @@ def iso_to_local(iso_str):
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         ldt = dt.astimezone(LOCAL_TZ)
-        return ldt.strftime("%Y-%m-%d"), ldt.isoformat(timespec="seconds")
+        return ldt.strftime("%Y-%m-%d"), ldt.isoformat()
     except Exception:
         return None, None
 
@@ -161,7 +178,7 @@ def ms_to_local(ms):
         if ts > 1e12:
             ts /= 1000.0
         ldt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(LOCAL_TZ)
-        return ldt.strftime("%Y-%m-%d"), ldt.isoformat(timespec="seconds")
+        return ldt.strftime("%Y-%m-%d"), ldt.isoformat()
     except Exception:
         return None, None
 
@@ -172,6 +189,47 @@ def clean_snippet(text, limit=900):
         return text
     h = limit // 3
     return text[:h] + " ... " + text[-(limit - h - 5):]
+
+
+def json_payload(text):
+    """Read a structured question/reply embedded in a transcript wrapper."""
+    start = re.search(r"[\[{]", text or "")
+    if start:
+        try:
+            value, _ = json.JSONDecoder().raw_decode(text[start.start():])
+            return value
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def popup_choices(prev_reply, user_input):
+    context = json_payload(prev_reply)
+    response = json_payload(user_input)
+    questions = context.get("questions", []) if isinstance(context, dict) else []
+    options = [option for question in questions if isinstance(question, dict)
+               for option in question.get("options", []) if isinstance(option, dict)]
+    replies = response if isinstance(response, list) else [response]
+    answers = []
+    for reply in replies:
+        if isinstance(reply, dict):
+            selected = reply.get("selectedOptionId", reply.get("option_id", reply.get("answer")))
+            answers.extend(selected if isinstance(selected, list) else [selected])
+    if not answers and response is None:
+        answers = [re.sub(r"^A1:\s*", "", user_input).strip()]
+    labels = {str(option.get("id", option.get("label", ""))): str(option.get("label", ""))
+              for option in options}
+    recommended = {key for key, label in labels.items() if "(Recommended)" in label}
+    recommended.update(label for label in labels.values() if "(Recommended)" in label)
+    known = set(labels) | set(labels.values())
+    chosen = [str(answer).strip() for answer in answers if isinstance(answer, (str, int))]
+    if chosen and all(answer in recommended for answer in chosen):
+        return "agreed"
+    if recommended and chosen and all(answer in known for answer in chosen):
+        return "went_against"
+    if chosen and all("(Recommended)" in answer for answer in chosen):
+        return "agreed"
+    return None
 
 
 def classify_decision(prev_reply, user_input, input_kind):
@@ -188,10 +246,14 @@ def classify_decision(prev_reply, user_input, input_kind):
     if u.endswith(("?", "？")) and len(u) < 42 and not STANCE_PAT.search(u) and not AGREE_PAT.search(u):
         return "skip"
 
-    if input_kind == "popup_answer" and "(Recommended)" in p:
-        if "(Recommended)" in u:
-            return "agreed"
-        return "went_against"
+    if input_kind == "popup_answer":
+        selected = popup_choices(p, u)
+        if selected:
+            return selected
+        # Free-form answers need their own explicit stance. An unmarked answer
+        # does not establish that the user rejected a recommended option.
+        if json_payload(u) is not None:
+            return "no_rec"
 
     has_rec = bool(REC_PAT.search(p))
     if has_rec:
@@ -246,12 +308,8 @@ def collect_claude_code():
                         elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
                             tid = b.get("id")
                             qs = (b.get("input") or {}).get("questions") or []
-                            ql = [
-                                f"Q: {q.get('question','')} | Options: {[opt.get('label','') for opt in (q.get('options') or [])]}"
-                                for q in qs
-                            ]
                             if tid:
-                                askq_prompts[tid] = "\n".join(ql)
+                                askq_prompts[tid] = json.dumps({"questions": qs}, ensure_ascii=False)
                 elif isinstance(c, str):
                     parts.append(c)
                 j = "\n".join(parts).strip()
@@ -282,6 +340,7 @@ def collect_claude_code():
                                     "date": day,
                                     "timestamp": ts_local,
                                     "input_kind": "popup_answer",
+                                    "source_event_id": str(b.get("tool_use_id") or uid or "") or None,
                                     "prev_reply": clean_snippet(prev_ctx, 1000),
                                     "user_input": tc[:700],
                                 })
@@ -315,7 +374,7 @@ def collect_claude_code():
 
             if uid and uid in seen_uuids:
                 continue
-            hk = (ts_local[:19], norm_hash(cleaned))
+            hk = make_key("Claude Code", ts_local, cleaned[:700], sid, uid)
             if hk in seen_ts:
                 continue
             if uid:
@@ -327,6 +386,7 @@ def collect_claude_code():
                 "date": day,
                 "timestamp": ts_local,
                 "input_kind": "goal" if is_goal else "message",
+                "source_event_id": uid,
                 "prev_reply": clean_snippet(last_assistant, 900),
                 "user_input": cleaned[:700],
             })
@@ -356,7 +416,7 @@ def collect_claude_code():
                         continue
                     if (ts_local[:16], disp[:40]) in cc_ts_prefix:
                         continue
-                    hk = (ts_local[:19], norm_hash(disp))
+                    hk = make_key("Claude Code", ts_local, disp[:700], sid)
                     if hk in seen_ts:
                         continue
                     seen_ts.add(hk)
@@ -372,6 +432,56 @@ def collect_claude_code():
         except Exception:
             pass
 
+    return records
+
+
+CODEX_HISTORY_CACHE = {}
+
+
+def read_codex_history_thread(connection, thread_id, order_column, event_column, turn_column="NULL"):
+    rows = connection.execute(
+        f"SELECT item_type, created_at_ms, item_json, {event_column}, {turn_column} FROM thread_items "
+        "WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') "
+        f"ORDER BY {order_column} ASC",
+        (thread_id,),
+    )
+    records = []
+    last_agent = ""
+    for item_type, created_ms, item_json, item_id, turn_id in rows:
+        try:
+            obj = json.loads(item_json)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        content = obj.get("content") or []
+        if isinstance(content, str):
+            text = content
+        else:
+            text = "\n".join(
+                block.get("text", "") for block in content
+                if isinstance(block, dict) and block.get("type") in ("text", "input_text", "output_text")
+            )
+        if item_type == "agentMessage":
+            last_agent = (obj.get("text") or text or last_agent).strip()
+            continue
+        text = BROWSER_CTX_RE.sub("", text).strip()
+        if not text or text.startswith("<heartbeat>"):
+            continue
+        day, timestamp = ms_to_local(created_ms)
+        if not day:
+            continue
+        source_event_id = obj.get("id") or item_id
+        if source_event_id and turn_id:
+            source_event_id = f"turn:{turn_id}:item:{source_event_id}"
+        records.append({
+            "agent": "Codex", "session_id": thread_id,
+            "date": day, "timestamp": timestamp,
+            "input_kind": "popup_answer" if text.startswith("<send_user_message_question_reply>") else "message",
+            "source_event_id": source_event_id,
+            "prev_reply": clean_snippet(last_agent, 900),
+            "user_input": text[:700],
+        })
     return records
 
 
@@ -404,54 +514,43 @@ def collect_codex():
             with closing(open_database_readonly(th_db)) as connection:
                 columns = {row[1] for row in connection.execute("PRAGMA table_info(thread_items)")}
                 order_column = "rollout_ordinal" if "rollout_ordinal" in columns else "created_at_ms"
-                tids = [row[0] for row in connection.execute(
-                    "SELECT DISTINCT thread_id FROM thread_items WHERE item_type='userMessage'"
-                )]
-                for tid in sorted(tids):
-                    if tid in excluded_tids:
-                        continue
-                    rows = connection.execute(
-                        "SELECT item_type, created_at_ms, item_json FROM thread_items "
-                        "WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') "
-                        f"ORDER BY {order_column} ASC",
-                        (tid,),
+                event_column = "item_id" if "item_id" in columns else "NULL"
+                turn_column = "turn_id" if "turn_id" in columns else "NULL"
+                # updated_at_ordinal changes for in-place event revisions, including
+                # SQLite WAL writes. A file modification-time cache would miss them.
+                update_column = "updated_at_ordinal" if "updated_at_ordinal" in columns else None
+                if update_column:
+                    human_threads = {row[0] for row in connection.execute(
+                        "SELECT DISTINCT thread_id FROM thread_items WHERE item_type='userMessage'"
+                    )}
+                    # The update-page index can cover this query without loading
+                    # large tool result JSON just to inspect a thread's signature.
+                    thread_signatures = connection.execute(
+                        f"SELECT thread_id, COUNT(*), MAX({update_column}) "
+                        "FROM thread_items GROUP BY thread_id"
                     ).fetchall()
-                    last_agent = ""
-                    for item_type, created_ms, item_json in rows:
-                        try:
-                            obj = json.loads(item_json)
-                        except (ValueError, TypeError):
-                            continue
-                        if not isinstance(obj, dict):
-                            continue
-                        content = obj.get("content") or []
-                        if isinstance(content, str):
-                            text = content
-                        else:
-                            text = "\n".join(
-                                block.get("text", "") for block in content
-                                if isinstance(block, dict) and block.get("type") in ("text", "input_text", "output_text")
-                            )
-                        if item_type == "agentMessage":
-                            last_agent = (obj.get("text") or text or last_agent).strip()
-                            continue
-                        text = BROWSER_CTX_RE.sub("", text).strip()
-                        if not text or text.startswith("<heartbeat>"):
-                            continue
-                        day, timestamp = ms_to_local(created_ms)
-                        if not day:
-                            continue
-                        key = (timestamp[:19], norm_hash(text))
-                        if key in seen_keys:
-                            continue
-                        seen_keys.add(key)
-                        records.append({
-                            "agent": "Codex", "session_id": tid,
-                            "date": day, "timestamp": timestamp,
-                            "input_kind": "popup_answer" if text.startswith("<send_user_message_question_reply>") else "message",
-                            "prev_reply": clean_snippet(last_agent, 900),
-                            "user_input": text[:700],
-                        })
+                else:
+                    thread_signatures = [(row[0], None, None) for row in connection.execute(
+                        "SELECT DISTINCT thread_id FROM thread_items WHERE item_type='userMessage'"
+                    )]
+                    human_threads = {row[0] for row in thread_signatures}
+                for tid, row_count, revision in sorted(thread_signatures):
+                    if tid in excluded_tids or tid not in human_threads:
+                        continue
+                    signature = (row_count, revision)
+                    cache_key = (str(th_db.resolve()), tid)
+                    cached = CODEX_HISTORY_CACHE.get(cache_key)
+                    if update_column and cached and cached[0] == signature:
+                        thread_records = cached[1]
+                    else:
+                        thread_records = read_codex_history_thread(connection, tid, order_column, event_column, turn_column)
+                        if update_column:
+                            CODEX_HISTORY_CACHE[cache_key] = (signature, thread_records)
+                    for record in thread_records:
+                        key = record_key(record)
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            records.append(dict(record))
                     history_tids.add(tid)
         except (sqlite3.Error, OSError):
             pass
@@ -493,7 +592,8 @@ def collect_codex():
                             day, timestamp = iso_to_local(row.get("timestamp"))
                             if not day:
                                 continue
-                            key = (timestamp[:19], norm_hash(text))
+                            source_event_id = payload.get("id") or row.get("id")
+                            key = make_key("Codex", timestamp, text[:700], tid, source_event_id)
                             if key in seen_keys:
                                 continue
                             seen_keys.add(key)
@@ -501,6 +601,7 @@ def collect_codex():
                                 "agent": "Codex", "session_id": tid,
                                 "date": day, "timestamp": timestamp,
                                 "input_kind": "popup_answer" if text.startswith("<send_user_message_question_reply>") else "message",
+                                "source_event_id": source_event_id,
                                 "prev_reply": clean_snippet(last_agent, 900),
                                 "user_input": text[:700],
                             })
@@ -560,7 +661,8 @@ def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"
                 ans = "A1: " + content.split("\nA1:", 1)[1].strip()
                 day, ts_local = iso_to_local(o.get("created_at"))
                 if day:
-                    hk = (day, ts_local[:16], norm_hash(ans))
+                    source_event_id = str(o.get("id") or "") or None
+                    hk = make_key(agent_name, ts_local, ans[:700], cid, source_event_id)
                     if hk not in seen_keys:
                         seen_keys.add(hk)
                         out.append({
@@ -569,6 +671,7 @@ def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"
                             "date": day,
                             "timestamp": ts_local,
                             "input_kind": "popup_answer",
+                            "source_event_id": source_event_id,
                             "prev_reply": clean_snippet((pending_askq + "\n---\n" + last_assistant).strip(), 1000),
                             "user_input": ans[:700],
                         })
@@ -583,7 +686,8 @@ def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"
             day, ts_local = iso_to_local(o.get("created_at"))
             if not day:
                 continue
-            hk = (ts_local[:19], norm_hash(txt))
+            source_event_id = str(o.get("id") or "") or None
+            hk = make_key(agent_name, ts_local, txt[:700], cid, source_event_id)
             if hk in seen_keys:
                 continue
             seen_keys.add(hk)
@@ -593,6 +697,7 @@ def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"
                 "date": day,
                 "timestamp": ts_local,
                 "input_kind": "goal" if txt.startswith("/goal") else default_kind,
+                "source_event_id": source_event_id,
                 "prev_reply": clean_snippet(last_assistant, 900),
                 "user_input": txt[:700],
             })
@@ -625,7 +730,8 @@ def parse_agy_db_fallback(db_path, agent_name, cid, seen_keys):
         ts_m = re.search(r"20\d\d-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", m_txt)
         dt = datetime.fromisoformat(ts_m.group(0)).replace(tzinfo=timezone.utc).astimezone(LOCAL_TZ) if ts_m else fb_ldt
         day, ts_local = dt.strftime("%Y-%m-%d"), dt.isoformat(timespec="seconds")
-        hk = (ts_local[:19], norm_hash(clean))
+        source_event_id = f"{cid}:step:{idx}"
+        hk = make_key(agent_name, ts_local, clean[:700], cid, source_event_id)
         if hk in seen_keys:
             continue
         seen_keys.add(hk)
@@ -635,6 +741,7 @@ def parse_agy_db_fallback(db_path, agent_name, cid, seen_keys):
             "date": day,
             "timestamp": ts_local,
             "input_kind": "cli_db" if agent_name == "Antigravity" else "message",
+            "source_event_id": source_event_id,
             "prev_reply": "",
             "user_input": clean[:700],
         })
@@ -731,7 +838,7 @@ def collect_orca():
                         day, ts_local = ms_to_local(obs)
                         if not day:
                             continue
-                        hk = (ts_local[:19], norm_hash(txt))
+                        hk = make_key("Orca", ts_local, txt[:700], sid, iid)
                         if hk in seen_keys:
                             continue
                         seen_keys.add(hk)
@@ -741,6 +848,7 @@ def collect_orca():
                             "date": day,
                             "timestamp": ts_local,
                             "input_kind": "message",
+                            "source_event_id": iid,
                             "prev_reply": clean_snippet(last_assistant, 900),
                             "user_input": txt[:700],
                         })
@@ -748,25 +856,18 @@ def collect_orca():
         except Exception:
             pass
 
-    existing_dh = {(r["date"], norm_hash(r["user_input"])) for r in records}
     for f in sorted(glob.glob(os.path.join(orca_root, "agy-sessions", "*", "brain", "*", ".system_generated", "logs", "transcript.jsonl"))):
         cid = brain_conversation_id(f)
+        if cid in seen_cids:
+            continue
         seen_cids.add(cid)
-        for r in parse_agy_transcript(f, "Orca", seen_keys):
-            dh = (r["date"], norm_hash(r["user_input"]))
-            if dh not in existing_dh:
-                records.append(r)
-                existing_dh.add(dh)
+        records.extend(parse_agy_transcript(f, "Orca", seen_keys))
 
     for db in sorted(glob.glob(os.path.join(orca_root, "agy-sessions", "*", "conversations", "*.db"))):
         cid = os.path.basename(db).replace(".db", "")
         if cid in seen_cids:
             continue
-        for r in parse_agy_db_fallback(db, "Orca", cid, seen_keys):
-            dh = (r["date"], norm_hash(r["user_input"]))
-            if dh not in existing_dh:
-                records.append(r)
-                existing_dh.add(dh)
+        records.extend(parse_agy_db_fallback(db, "Orca", cid, seen_keys))
 
     return records
 
@@ -775,38 +876,68 @@ def refresh_records():
     with REFRESH_LOCK:
         os.makedirs(DATA_DIR, exist_ok=True)
         existing = {}
-        existing_day_hash = {}
+        legacy_aliases = {}
         max_id = -1
+        changed = False
 
         if os.path.exists(RECORDS_PATH):
-            with open(RECORDS_PATH, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
+            with open(RECORDS_PATH, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
                     try:
-                        r = json.loads(line)
-                    except Exception:
+                        record = json.loads(line)
+                    except ValueError:
                         continue
-                    k = make_key(r["agent"], r["timestamp"], r["user_input"])
-                    existing[k] = r
-                    existing_day_hash[(r["agent"], r["date"], norm_hash(r["user_input"]))] = r
-                    if isinstance(r.get("id"), int) and r["id"] > max_id:
-                        max_id = r["id"]
+                    if not isinstance(record, dict) or not all(
+                        isinstance(record.get(field), str)
+                        for field in ("agent", "timestamp", "date", "user_input")
+                    ):
+                        continue
+                    key = record_key(record)
+                    existing[key] = record
+                    if not record.get("source_event_id"):
+                        legacy_aliases.setdefault(legacy_record_key(record), []).append(key)
+                    if isinstance(record.get("id"), int):
+                        max_id = max(max_id, record["id"])
 
         fresh = collect_claude_code() + collect_codex() + collect_antigravity() + collect_orca()
         added = 0
-        for r in fresh:
-            k = make_key(r["agent"], r["timestamp"], r["user_input"])
-            dh = (r["agent"], r["date"], norm_hash(r["user_input"]))
-            if k in existing or dh in existing_day_hash:
-                continue
-            max_id += 1
-            r["id"] = max_id
-            r["label"] = classify_decision(r.get("prev_reply", ""), r.get("user_input", ""), r.get("input_kind", "message"))
-            existing[k] = r
-            existing_day_hash[dh] = r
-            added += 1
+        for incoming in fresh:
+            record = dict(incoming)
+            key = record_key(record)
+            previous = existing.get(key)
+            if previous is None:
+                # Upgrade the one legacy cached event matching this source event.
+                # Further identical messages remain distinct by time or event ID.
+                candidates = legacy_aliases.get(legacy_record_key(record), [])
+                for old_key in candidates:
+                    old = existing.get(old_key)
+                    if old is not None and old["user_input"] == record["user_input"]:
+                        previous = existing.pop(old_key)
+                        break
+            if previous is None:
+                max_id += 1
+                record["id"] = max_id
+                added += 1
+            else:
+                record = dict(previous, **record)
+            existing[key] = record
+            if record != previous:
+                changed = True
 
-        all_recs = sorted(existing.values(), key=lambda x: (x["timestamp"], x["agent"], x.get("id", 0)))
-        if added > 0 or not os.path.exists(RECORDS_PATH):
+        # Existing events whose source files have expired retain their history,
+        # and receive the current classifier just like newly collected events.
+        for record in existing.values():
+            label = classify_decision(
+                record.get("prev_reply", ""), record["user_input"],
+                record.get("input_kind", "message"),
+            )
+            if record.get("label") != label or record.get("classification_version") != CLASSIFICATION_VERSION:
+                record["label"] = label
+                record["classification_version"] = CLASSIFICATION_VERSION
+                changed = True
+
+        all_recs = sorted(existing.values(), key=lambda item: (item["timestamp"], item["agent"], item.get("id", 0)))
+        if changed or not os.path.exists(RECORDS_PATH):
             temp_path = None
             try:
                 with tempfile.NamedTemporaryFile(
@@ -824,6 +955,7 @@ def refresh_records():
                     os.unlink(temp_path)
 
         return all_recs, added
+
 
 if __name__ == "__main__":
     recs, added = refresh_records()

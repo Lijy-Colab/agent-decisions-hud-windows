@@ -76,6 +76,7 @@ chmod +x "$STAGE_APP/Contents/MacOS/AgentDecisionsHUD"
 info "Bundling local dashboard backend & app icon..."
 cp "$SRC_ROOT/src/server.py" "$STAGE_APP/Contents/Resources/server.py"
 cp "$SRC_ROOT/src/collector.py" "$STAGE_APP/Contents/Resources/collector.py"
+cp "$SRC_ROOT/src/autonomy.py" "$STAGE_APP/Contents/Resources/autonomy.py"
 chmod +x "$STAGE_APP/Contents/Resources/server.py" "$STAGE_APP/Contents/Resources/collector.py"
 if [[ -f "$SRC_ROOT/assets/AppIcon.icns" ]]; then
   cp "$SRC_ROOT/assets/AppIcon.icns" "$STAGE_APP/Contents/Resources/AppIcon.icns"

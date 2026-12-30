@@ -146,7 +146,7 @@ try {
     $InstallDir = Assert-ApplicationDirectory $InstallDir
     $python = Find-Python
     $sourceDirectory = Get-SourceDirectory
-    foreach ($required in @('src\collector.py', 'src\server.py', 'src\windows_hud.py', 'uninstall.ps1', 'start.cmd', 'LICENSE')) {
+    foreach ($required in @('src\collector.py', 'src\autonomy.py', 'src\server.py', 'src\windows_hud.py', 'uninstall.ps1', 'start.cmd', 'LICENSE')) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $required) -PathType Leaf)) {
             throw "Missing application source: $required"
         }
@@ -169,7 +169,7 @@ try {
         throw 'The installed src directory is a link. Choose an ordinary installation directory.'
     }
     New-Item -ItemType Directory -Path $sourceTarget -Force | Out-Null
-    foreach ($relative in @('src\collector.py', 'src\server.py', 'src\windows_hud.py', 'uninstall.ps1', 'start.cmd', 'LICENSE')) {
+    foreach ($relative in @('src\collector.py', 'src\autonomy.py', 'src\server.py', 'src\windows_hud.py', 'uninstall.ps1', 'start.cmd', 'LICENSE')) {
         $destination = Join-Path $InstallDir $relative
         $pending = $destination + '.new-' + [Guid]::NewGuid().ToString('N')
         Copy-Item -LiteralPath (Join-Path $sourceDirectory $relative) -Destination $pending

@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import threading
 import unittest
+from unittest import mock
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -10,6 +11,30 @@ import server
 
 
 class DashboardTests(unittest.TestCase):
+    def test_autonomy_only_dates_are_available_to_filters(self):
+        today = server.datetime.now(server.LOCAL_TZ).date()
+        earlier = (today - server.timedelta(days=2)).isoformat()
+        auto_stats = {"available": True, "daily": {earlier: {"actions": 4}}}
+        stats = server.build_stats([], auto_stats)
+        self.assertEqual(stats["days"][0], earlier)
+        self.assertEqual(stats["autonomy"]["daily"][earlier]["actions"], 4)
+        self.assertEqual(stats["daily"][earlier]["Codex"], [0, 0, 0, 0])
+        self.assertEqual(stats["today_summary"]["eff"], 0)
+
+    def test_auto_refresh_failure_marks_availability(self):
+        previous = server.CACHED_STATS
+        cached = {"available": True, "daily": {}}
+        try:
+            with mock.patch.object(server.collector, "refresh_records", return_value=([], 0)), \
+                 mock.patch.object(server.autonomy, "refresh_stats", side_effect=OSError("source unavailable")), \
+                 mock.patch.object(server.autonomy, "load_cached_stats", return_value=cached):
+                stats = server.do_refresh()
+            self.assertFalse(stats["autonomy"]["available"])
+            self.assertEqual(stats["today_summary"]["eff"], 0)
+            self.assertIn("error", stats["autonomy"])
+        finally:
+            server.CACHED_STATS = previous
+
     def test_counts_and_unicode_through_http(self):
         today = server.datetime.now(server.LOCAL_TZ).date().isoformat()
         records = [

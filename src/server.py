@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collector
+import autonomy
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("AGENT_HUD_PORT", "8790"))
@@ -22,12 +23,14 @@ AGENTS = ["Claude Code", "Antigravity", "Codex", "Orca"]
 STATE_LOCK = threading.Lock()
 REFRESH_LOCK = threading.Lock()
 CACHED_STATS = None
-APP_VERSION = "1.0.0-windows"
+APP_VERSION = "1.1.0-windows"
 
 
-def build_stats(records):
+def build_stats(records, autonomy_stats=None):
     today_iso = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
     eff_dates = [r["date"] for r in records if r.get("label") != "skip" and r.get("date")]
+    if autonomy_stats:
+        eff_dates.extend(autonomy_stats.get("daily", {}))
     d0 = date.fromisoformat(min(eff_dates)) if eff_dates else date.fromisoformat(today_iso)
     d1 = max(date.fromisoformat(max(eff_dates)), date.fromisoformat(today_iso)) if eff_dates else date.fromisoformat(today_iso)
 
@@ -61,7 +64,7 @@ def build_stats(records):
     today_counts = {a: daily[today_iso][a] for a in AGENTS}
     today_eff = sum(c[0] + c[1] + c[2] for c in today_counts.values())
 
-    return {
+    stats = {
         "updated_at": datetime.now(LOCAL_TZ).isoformat(timespec="seconds"),
         "today": today_iso,
         "today_summary": {
@@ -77,6 +80,9 @@ def build_stats(records):
         "total_records": len(records),
         "recent": recent_decisions,
     }
+    if autonomy_stats is not None:
+        stats["autonomy"] = autonomy_stats
+    return stats
 
 
 def load_cached_records_fast():
@@ -95,7 +101,13 @@ def do_refresh():
     global CACHED_STATS
     with REFRESH_LOCK:
         recs, added = collector.refresh_records()
-        stats = build_stats(recs)
+        try:
+            auto_stats = autonomy.refresh_stats()
+        except Exception:
+            auto_stats = autonomy.load_cached_stats()
+            auto_stats["available"] = False
+            auto_stats["error"] = "Automatic activity could not be refreshed."
+        stats = build_stats(recs, auto_stats)
         stats["newly_added"] = added
         with STATE_LOCK:
             CACHED_STATS = stats
@@ -262,6 +274,80 @@ function getVisibleDays() {
   return days;
 }
 
+function getAutonomySummary(days) {
+  const data = DATA.autonomy;
+  if (!data || !data.available || !["ALL", "Codex"].includes(state.agent)) return null;
+  const summary = { actions: 0, human_inputs: 0, runs: 0, successful: 0, failed: 0, unknown: 0, max_actions_per_run: 0, by_kind: {} };
+  for (const day of days) {
+    const row = data.daily[day] || {};
+    for (const key of ["actions", "human_inputs", "runs", "successful", "failed", "unknown"]) {
+      summary[key] += Number(row[key] || 0);
+    }
+    summary.max_actions_per_run = Math.max(summary.max_actions_per_run, row.max_actions_per_run || 0);
+    for (const [kind, count] of Object.entries(row.by_kind || {})) {
+      summary.by_kind[kind] = (summary.by_kind[kind] || 0) + count;
+    }
+  }
+  summary.actions_per_input = summary.human_inputs ? summary.actions / summary.human_inputs : null;
+  return summary;
+}
+
+function renderAutonomy(days) {
+  const summary = getAutonomySummary(days);
+  const heading = '<div class="section-title"><span>Codex autonomous activity</span><span style="font-size:11.5px;font-weight:400;color:var(--sub)">Selected date range</span></div>';
+  if (!summary) {
+    const message = !["ALL", "Codex"].includes(state.agent)
+      ? 'Automatic activity currently covers Codex. Select All Agents or Codex to view it.'
+      : 'Automatic activity is unavailable or still indexing local Codex history.';
+    return `<div class="panel" id="autonomy-panel">${heading}<div class="subtitle">${message}</div></div>`;
+  }
+  const width = 960, height = 180, left = 40, right = 12, top = 12, bottom = 28;
+  const plotHeight = height - top - bottom;
+  const rows = days.map(day => ({ day, ...(DATA.autonomy.daily[day] || {}) }));
+  const maximum = Math.max(1, ...rows.map(row => Number(row.actions || 0)));
+  const step = (width - left - right) / Math.max(1, rows.length);
+  const barWidth = Math.max(1, Math.min(24, step * 0.72));
+  let chart = `<svg class="bar-svg" viewBox="0 0 ${width} ${height}" aria-label="Daily Codex autonomous actions">`;
+  for (const fraction of [0, 0.5, 1]) {
+    const y = top + plotHeight * (1 - fraction);
+    chart += `<line x1="${left}" y1="${y}" x2="${width-right}" y2="${y}" stroke="var(--grid)"/><text x="2" y="${y+4}" font-size="11" fill="var(--sub)">${Math.round(maximum*fraction)}</text>`;
+  }
+  rows.forEach((row, index) => {
+    let accumulated = 0;
+    for (const [key, color] of [["successful", "#22a06b"], ["failed", "#d95050"], ["unknown", "#8b99ac"]]) {
+      const value = Number(row[key] || 0);
+      const barHeight = value / maximum * plotHeight;
+      if (barHeight) {
+        const x = left + index * step + (step - barWidth) / 2;
+        const y = top + plotHeight - (accumulated + value) / maximum * plotHeight;
+        chart += `<rect x="${x}" y="${y}" width="${barWidth}" height="${barHeight}" fill="${color}"><title>${row.day}: ${value} ${key}</title></rect>`;
+      }
+      accumulated += value;
+    }
+  });
+  const ticks = [...new Set([0, Math.floor((rows.length-1)/2), rows.length-1])];
+  for (const index of ticks) {
+    const x = left + index * step + step / 2;
+    chart += `<text x="${x}" y="${height-6}" text-anchor="middle" font-size="11" fill="var(--sub)">${fmtDate(rows[index].day)}</text>`;
+  }
+  chart += '</svg>';
+  const names = { command: 'Commands', file_change: 'File changes', web_search: 'Web searches', tool: 'Tool calls', subagent: 'Subagent activity', image_view: 'Image views' };
+  const breakdown = Object.entries(summary.by_kind).sort((a, b) => b[1] - a[1]).map(([kind, count]) =>
+    `<span class="legend-item">${names[kind] || 'Other actions'} <strong>${Number(count).toLocaleString()}</strong></span>`
+  ).join('');
+  return `<div class="panel" id="autonomy-panel">${heading}
+    <div class="subtitle" style="margin-bottom:14px">Observed actions in Codex and linked subagents. Runs are estimated segments between real human inputs.</div>
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-label">Auto actions</div><div class="kpi-val">${summary.actions.toLocaleString()}</div><div class="kpi-sub">Observed execution events</div></div>
+      <div class="kpi"><div class="kpi-label">Human inputs</div><div class="kpi-val">${summary.human_inputs.toLocaleString()}</div><div class="kpi-sub">Includes task initiation and follow-ups</div></div>
+      <div class="kpi"><div class="kpi-label">Autonomous runs</div><div class="kpi-val">${summary.runs.toLocaleString()}</div><div class="kpi-sub">Largest segment ${summary.max_actions_per_run.toLocaleString()} actions</div></div>
+      <div class="kpi"><div class="kpi-label">Actions per input</div><div class="kpi-val">${summary.actions_per_input === null ? '—' : summary.actions_per_input.toFixed(1)}</div><div class="kpi-sub">Actions divided by human inputs</div></div>
+    </div>
+    <div class="legend"><span class="legend-item"><span class="swatch" style="background:#22a06b"></span>Reported successful ${summary.successful.toLocaleString()}</span><span class="legend-item"><span class="swatch" style="background:#d95050"></span>Failed ${summary.failed.toLocaleString()}</span><span class="legend-item"><span class="swatch" style="background:#8b99ac"></span>Unknown outcome ${summary.unknown.toLocaleString()}</span></div>
+    ${chart}<div class="legend" style="margin-top:12px;margin-bottom:0">${breakdown}</div>
+  </div>`;
+}
+
 async function fetchStats() {
   const res = await fetch("/api/stats");
   DATA = await res.json();
@@ -301,6 +387,11 @@ function export4x5Png() {
   ctx.fillStyle = "#5F6368";
   ctx.font = "400 36px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
   ctx.fillText(`${scope}, ${fmtDate(days[0])} – ${fmtDate(days[days.length-1])}, ${yr}`, 124, 282);
+  const autoSummary = getAutonomySummary(days);
+  if (autoSummary) {
+    ctx.font = "400 28px Segoe UI, Arial, sans-serif";
+    ctx.fillText(`Codex: ${autoSummary.actions.toLocaleString()} auto actions · ${autoSummary.runs.toLocaleString()} runs · ${autoSummary.human_inputs.toLocaleString()} human inputs`, 124, 336);
+  }
 
   const drawSw = (x, y, col, lbl) => {
     ctx.fillStyle = col; ctx.fillRect(x, y, 34, 34);
@@ -589,7 +680,7 @@ function renderFull() {
   document.getElementById("root").innerHTML = `<div class="app">
     <div class="top-bar">
       <div>
-        <div class="title">Daily effective decisions</div>
+        <div class="title">Human decisions &amp; agent activity</div>
         <div class="subtitle">${state.agent === "ALL" ? "All 4 coding agents (Desktop + CLI + Side Chats)" : state.agent} · ${fmtDate(days[0])} to ${fmtDate(days[days.length-1])}, ${yr} · 100% Local · Updated ${DATA.updated_at.slice(11,19)}</div>
       </div>
       <div class="top-actions">
@@ -620,7 +711,9 @@ function renderFull() {
       <div class="kpi"><div class="kpi-label">Agreed vs. against</div><div class="kpi-val">${agreePct}%</div><div class="kpi-sub">${sumAG} agreed · ${sumWA} against (${recT} recs)</div></div>
     </div>
 
-    <div class="panel"><div class="legend">${legendHtml}</div>${svg}</div>
+    ${renderAutonomy(days)}
+
+    <div class="panel"><div class="section-title"><span>Human effective decisions</span></div><div class="legend">${legendHtml}</div>${svg}</div>
 
     <div class="panel">
       <div class="section-title"><span>Per-Agent Breakdown</span><span style="font-size:11.5px;font-weight:400;color:var(--sub)">Includes Desktop, CLI, Popups, /goal & Side Chats</span></div>
@@ -704,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 stats = CACHED_STATS
             if stats is None:
-                stats = build_stats(load_cached_records_fast())
+                stats = build_stats(load_cached_records_fast(), autonomy.load_cached_stats())
             self._send(200, json.dumps(stats, ensure_ascii=False), "application/json; charset=utf-8")
         elif path == "/health":
             self._send(200, json.dumps({
@@ -745,7 +838,7 @@ def start_server(port=None):
     """Bind a loopback server. The caller owns its serving thread and lifetime."""
     global CACHED_STATS
     httpd = DashboardServer((HOST, PORT if port is None else port), Handler)
-    CACHED_STATS = build_stats(load_cached_records_fast())
+    CACHED_STATS = build_stats(load_cached_records_fast(), autonomy.load_cached_stats())
     threading.Thread(target=do_refresh, daemon=True).start()
     threading.Thread(target=background_loop, args=(httpd.stop_event,), daemon=True).start()
     return httpd
